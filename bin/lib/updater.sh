@@ -96,14 +96,27 @@ up_download() { # url dest
 }
 
 # Resolve a vendor "latest" URL to a filename without downloading the body.
+# Prefers Content-Disposition, else the basename of the final (post-redirect) URL.
 up_resolve_url_filename() {
   local headers final base
-  headers=$(curl -sIL --max-time 30 -D - -o /dev/null "$1")
-  final=$(printf '%s\n' "$headers" | grep -i '^content-disposition:' | tail -n1 \
-          | grep -Po 'filename="?\K[^";]+' || true)
-  [[ -z "$final" ]] && final=$(printf '%s\n' "$headers" | tail -n1 | grep -i '^location:' | tr -d '\r' | awk '{print $2}')
-  base=$(basename "${final:-$1}")
+  headers=$(curl -sIL --max-time 30 -D - -o /dev/null -w '\n%{url_effective}' "$1")
+  final=$(printf '%s\n' "$headers" | tail -n 1)
+  base=$(printf '%s\n' "$headers" | grep -i '^content-disposition:' | tail -n 1 \
+         | grep -Po 'filename="?\K[^";]+' || true)
+  [[ -z "$base" ]] && base=$(basename "$final")
   printf '%s' "${base%%\?*}"
+}
+
+# If $2 (a JSON key) is set, treat $1 as a JSON API URL and print the URL stored
+# under that key (e.g. cursor's api/download returns {"downloadUrl": ...}).
+up_resolve_json_url() {
+  curl -fsSL --max-time 30 "$1" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin)[sys.argv[1]])
+except Exception:
+    sys.exit(1)
+' "$2"
 }
 
 up_looks_like_appimage() { # ELF magic check

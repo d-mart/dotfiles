@@ -32,9 +32,9 @@ usage() {
 
 # --- conf loading / validation ----------------------------------------------
 
-CONF_KEYS=(name type repo asset_regex latest_url pkg dir link file_regex prune
-           version_match pre_resolve post_install current_hook hook install_dir
-           product_json download_page description)
+CONF_KEYS=(name type repo asset_regex latest_url url_json_key pkg dir link file_regex
+           prune version_match pre_resolve post_install current_hook hook
+           install_dir product_json download_page description)
 
 up_load_conf() { # name
   local f="$UPDATER_DIR/$1.conf" k
@@ -164,10 +164,15 @@ up_do_github_appimage() {
 }
 
 up_do_url_appimage() {
-  local asset current tmp f
+  local asset current tmp f url="$latest_url"
   local -a pextra=()
-  asset=$(up_resolve_url_filename "$latest_url")
-  [[ "$asset" == *.AppImage ]] || { up_err "$name: could not resolve an AppImage filename from $latest_url"; return 1; }
+  # Some vendors expose "latest" as a JSON API (url_json_key=downloadUrl etc.).
+  if [[ -n "${url_json_key:-}" ]]; then
+    url=$(up_resolve_json_url "$latest_url" "$url_json_key") \
+      || { up_err "$name: could not extract '$url_json_key' from $latest_url"; return 1; }
+  fi
+  asset=$(up_resolve_url_filename "$url")
+  [[ "$asset" == *.AppImage ]] || { up_err "$name: could not resolve an AppImage filename from $url"; return 1; }
   current=$(up_link_current "$dir" "$link")
   up_log "$name: current=${current:-none} latest=$asset"
 
@@ -189,7 +194,7 @@ up_do_url_appimage() {
   up_log "Updating $name: ${current:-none} -> $asset"
   tmp=$(up_mktmp "update-${name}")
   f="$tmp/$asset"
-  up_download "$latest_url" "$f" || { up_err "$name: download failed"; return 1; }
+  up_download "$url" "$f" || { up_err "$name: download failed"; return 1; }
   up_looks_like_appimage "$f" || { up_err "$name: downloaded file is not an AppImage (ELF check failed)"; return 1; }
   [[ -n "${prune:-}" ]] && pextra=(--prune="$prune")
   "$SELF_DIR/appimage-install" --dir "$dir" --link "$link" ${pextra[@]+"${pextra[@]}"} "$f" \

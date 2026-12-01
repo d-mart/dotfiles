@@ -158,6 +158,23 @@ class UpdateCliTest(unittest.TestCase):
         self.assertIn("repo=cjpais/Handy", r.stdout)
         self.assertIn("link=handy.AppImage", r.stdout)
 
+    def test_vendor_url_confs(self):
+        # cursor: official JSON API + url_json_key; lm-studio: official redirect;
+        # ghostty: pkgforge github-appimage (linked from ghostty.org docs)
+        r = run([UPDATE, "--show", "cursor"])
+        self.assertIn("type=url-appimage", r.stdout)
+        self.assertIn("url_json_key=downloadUrl", r.stdout)
+        self.assertIn("releaseTrack=stable", r.stdout)
+        r = run([UPDATE, "--show", "lm-studio"])
+        self.assertIn("type=url-appimage", r.stdout)
+        self.assertIn("lmstudio.ai/download/latest/linux/x64", r.stdout)
+        r = run([UPDATE, "--show", "ghostty"])
+        self.assertIn("type=github-appimage", r.stdout)
+        self.assertIn("repo=pkgforge-dev/ghostty-appimage", r.stdout)
+        # maestro has no machine-readable endpoint: stays manual
+        r = run([UPDATE, "--show", "maestro"])
+        self.assertIn("type=manual-appimage", r.stdout)
+
     def test_unknown_name_fails(self):
         r = run([UPDATE, "no-such-app"])
         self.assertNotEqual(r.returncode, 0)
