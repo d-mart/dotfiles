@@ -35,7 +35,6 @@ class DeriveTest(unittest.TestCase):
         "Cursor-3.30.14-x86_64.AppImage": "cursor.AppImage",
         "Ghostty-1.4.0-x86_64.AppImage": "ghostty.AppImage",
         "LM-Studio-0.4.2-2-x64.AppImage": "lm-studio.AppImage",
-        "maestro-0.15.2-x86_64.AppImage": "maestro.AppImage",
         "BambuStudio_ubuntu24.04-v02.08.02.61-20260820225108.AppImage": "bambustudio.AppImage",
         "BambuStudio_ubu24-v02.09.02.62-20261124164959.AppImage": "bambustudio.AppImage",
     }
@@ -138,7 +137,7 @@ class InstallPruneTest(unittest.TestCase):
 
 class UpdateCliTest(unittest.TestCase):
     ALL = ["antigravity", "bambustudio", "cursor", "espanso", "ghostty",
-           "handy", "lm-studio", "maestro", "rustdesk"]
+           "handy", "lm-studio", "rustdesk"]
 
     def test_list(self):
         r = run([UPDATE, "--list"])
@@ -171,9 +170,6 @@ class UpdateCliTest(unittest.TestCase):
         r = run([UPDATE, "--show", "ghostty"])
         self.assertIn("type=github-appimage", r.stdout)
         self.assertIn("repo=pkgforge-dev/ghostty-appimage", r.stdout)
-        # maestro has no machine-readable endpoint: stays manual
-        r = run([UPDATE, "--show", "maestro"])
-        self.assertIn("type=manual-appimage", r.stdout)
 
     def test_unknown_name_fails(self):
         r = run([UPDATE, "no-such-app"])
