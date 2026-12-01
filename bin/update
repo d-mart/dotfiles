@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# update — central dispatcher for app updaters. The inventory is
+# bin/updaters.d/*.conf (one small file per app); installed state is probed
+# live, so there is no separate state to drift out of sync.
+#
+# Usage:
+#   update --list               list all updaters
+#   update --validate           offline sanity-check every conf
+#   update --show <name>        print the resolved config for <name>
+#   update <name>...            update one or more apps
+#   update --all                update everything (add -c to only check)
+#
+# Flags: -c/--check report only, -f/--force reinstall even if current.
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+UPDATER_DIR="${UPDATER_DIR:-$SELF_DIR/updaters.d}"
+# shellcheck source=lib/updater.sh
+source "$SELF_DIR/lib/updater.sh"
+# shellcheck source=lib/updater-hooks.sh
+source "$SELF_DIR/lib/updater-hooks.sh"
+
+up_set_arch
+
+UP_CHECK=0
+UP_FORCE=0
+UP_EXTRA=()
+
+usage() {
+  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# --- conf loading / validation ----------------------------------------------
+
+CONF_KEYS=(name type repo asset_regex latest_url pkg dir link file_regex prune
+           version_match pre_resolve post_install current_hook hook install_dir
+           product_json download_page description)
+
+up_load_conf() { # name
+  local f="$UPDATER_DIR/$1.conf" k
+  [[ -f "$f" ]] || return 1
+  for k in "${CONF_KEYS[@]}"; do unset "$k" 2>/dev/null || true; done
+  version_match=exact
+  # shellcheck disable=SC1090
+  . "$f"
+  name="$1"
+}
+
+up_validate_one() { # name — offline checks; prints ok/FAIL lines
+  local n="$1" errors=0 k v
+  local -a req=()
+  up_load_conf "$n" || { echo "FAIL $n: cannot load $UPDATER_DIR/$n.conf"; return 1; }
+  # Hooks may set keys (e.g. espanso sets pkg/asset_regex); run them quietly.
+  [[ -n "${pre_resolve:-}" ]] && "$pre_resolve" >/dev/null 2>&1
+  case "$type" in
+    github-deb)      req=(repo asset_regex pkg) ;;
+    github-appimage) req=(repo asset_regex dir link) ;;
+    url-appimage)    req=(latest_url dir link) ;;
+    manual-appimage) req=(dir link file_regex) ;;
+    custom)          req=(hook) ;;
+    *) echo "FAIL $n: unknown type '${type:-}'"; return 1 ;;
+  esac
+  for k in "${req[@]}"; do
+    v="${!k:-}"
+    if [[ -z "$v" ]]; then echo "FAIL $n: missing '$k'"; errors=1; fi
+  done
+  for k in asset_regex file_regex; do
+    v="${!k:-}"
+    if [[ -n "$v" ]]; then
+      printf 'x' | grep -Eq "$v" 2>/dev/null
+      [[ $? -eq 2 ]] && { echo "FAIL $n: invalid regex in $k: $v"; errors=1; }
+    fi
+  done
+  if [[ "$type" == custom ]] && ! declare -F "$hook" >/dev/null; then
+    echo "FAIL $n: hook function '$hook' not defined in lib/updater-hooks.sh"; errors=1
+  fi
+  if [[ "$type" == github-appimage || "$type" == manual-appimage || "$type" == url-appimage ]]; then
+    [[ "$link" == *.AppImage ]] || { echo "FAIL $n: link should end in .AppImage"; errors=1; }
+  fi
+  [[ "$errors" -eq 0 ]] && echo "ok   $n ($type)"
+  return "$errors"
+}
+
+up_all_names() {
+  local f
+  for f in "$UPDATER_DIR"/*.conf; do basename "$f" .conf; done | sort
+}
+
+# --- per-type runners ---------------------------------------------------------
+
+up_do_github_deb() {
+  local resolved tag url current tmp deb
+  up_log "$name: resolving latest release of $repo..."
+  resolved=$(up_github_latest_asset "$repo" "$asset_regex") \
+    || { up_err "$name: no release asset matching /$asset_regex/ in $repo"; return 1; }
+  tag=${resolved%%$'\t'*}
+  url=${resolved#*$'\t'}
+  if [[ -n "${current_hook:-}" ]]; then current=$("$current_hook"); else current=$(up_dpkg_current "$pkg"); fi
+  up_log "$name: current=${current:-none} latest=$tag"
+
+  if [[ "$UP_CHECK" -eq 1 ]]; then
+    if up_version_eq "$current" "$tag" "$version_match"; then
+      up_log "$name is up to date ($current)."
+    else
+      up_log "Update available: ${current:-none} -> $tag"
+    fi
+    return 0
+  fi
+  if up_version_eq "$current" "$tag" "$version_match" && [[ "$UP_FORCE" -eq 0 ]]; then
+    up_log "$name is already up to date ($current)."
+    [[ -n "${post_install:-}" ]] && "$post_install"
+    return 0
+  fi
+
+  up_log "Updating $name: ${current:-none} -> $tag"
+  tmp=$(up_mktmp "update-${name}")
+  deb="$tmp/$(basename "$url")"
+  up_download "$url" "$deb" || { up_err "$name: download failed"; return 1; }
+  up_looks_like_deb "$deb" || { up_err "$name: downloaded file is not a valid .deb"; return 1; }
+  # _apt can't read a 0700 mktemp dir; let it see the file to avoid the
+  # "unsandboxed download" warning from apt.
+  chmod 755 "$tmp"
+  chmod 644 "$deb"
+  sudo apt install -y "$deb" || { up_err "$name: apt install failed"; return 1; }
+  [[ -n "${post_install:-}" ]] && "$post_install"
+  up_log "$name is now at $(up_dpkg_current "$pkg")"
+}
+
+up_do_github_appimage() {
+  local resolved tag url asset current tmp f
+  local -a pextra=()
+  resolved=$(up_github_latest_asset "$repo" "$asset_regex") \
+    || { up_err "$name: no release asset matching /$asset_regex/ in $repo"; return 1; }
+  tag=${resolved%%$'\t'*}
+  url=${resolved#*$'\t'}
+  asset=$(basename "$url")
+  current=$(up_link_current "$dir" "$link")
+  up_log "$name: current=${current:-none} latest=$asset"
+
+  if [[ "$UP_CHECK" -eq 1 ]]; then
+    if [[ -z "$current" ]]; then
+      up_log "Not installed; would install $asset"
+    elif up_appimage_older "$current" "$asset"; then
+      up_log "Update available: $current -> $asset"
+    else
+      up_log "$name is up to date ($current)."
+    fi
+    return 0
+  fi
+  if [[ -n "$current" ]] && ! up_appimage_older "$current" "$asset" && [[ "$UP_FORCE" -eq 0 ]]; then
+    up_log "$name is already up to date ($current)."
+    return 0
+  fi
+
+  up_log "Updating $name: ${current:-none} -> $asset"
+  tmp=$(up_mktmp "update-${name}")
+  f="$tmp/$asset"
+  up_download "$url" "$f" || { up_err "$name: download failed"; return 1; }
+  up_looks_like_appimage "$f" || { up_err "$name: downloaded file is not an AppImage (ELF check failed)"; return 1; }
+  [[ -n "${prune:-}" ]] && pextra=(--prune="$prune")
+  "$SELF_DIR/appimage-install" --dir "$dir" --link "$link" ${pextra[@]+"${pextra[@]}"} "$f" \
+    || { up_err "$name: appimage-install failed"; return 1; }
+  up_log "$name installed: $dir/$link -> $(up_link_current "$dir" "$link")"
+}
+
+up_do_url_appimage() {
+  local asset current tmp f
+  local -a pextra=()
+  asset=$(up_resolve_url_filename "$latest_url")
+  [[ "$asset" == *.AppImage ]] || { up_err "$name: could not resolve an AppImage filename from $latest_url"; return 1; }
+  current=$(up_link_current "$dir" "$link")
+  up_log "$name: current=${current:-none} latest=$asset"
+
+  if [[ "$UP_CHECK" -eq 1 ]]; then
+    if [[ -z "$current" ]]; then
+      up_log "Not installed; would install $asset"
+    elif up_appimage_older "$current" "$asset"; then
+      up_log "Update available: $current -> $asset"
+    else
+      up_log "$name is up to date ($current)."
+    fi
+    return 0
+  fi
+  if [[ -n "$current" ]] && ! up_appimage_older "$current" "$asset" && [[ "$UP_FORCE" -eq 0 ]]; then
+    up_log "$name is already up to date ($current)."
+    return 0
+  fi
+
+  up_log "Updating $name: ${current:-none} -> $asset"
+  tmp=$(up_mktmp "update-${name}")
+  f="$tmp/$asset"
+  up_download "$latest_url" "$f" || { up_err "$name: download failed"; return 1; }
+  up_looks_like_appimage "$f" || { up_err "$name: downloaded file is not an AppImage (ELF check failed)"; return 1; }
+  [[ -n "${prune:-}" ]] && pextra=(--prune="$prune")
+  "$SELF_DIR/appimage-install" --dir "$dir" --link "$link" ${pextra[@]+"${pextra[@]}"} "$f" \
+    || { up_err "$name: appimage-install failed"; return 1; }
+  up_log "$name installed: $dir/$link -> $(up_link_current "$dir" "$link")"
+}
+
+up_do_manual_appimage() {
+  local f best current
+  local -a pextra=()
+  best=""
+  for f in "$dir"/*.AppImage; do
+    [[ -e "$f" ]] || continue
+    if printf '%s' "$(basename "$f")" | grep -Eq "$file_regex"; then
+      if [[ -z "$best" ]] || up_appimage_older "$(basename "$best")" "$(basename "$f")"; then
+        best="$f"
+      fi
+    fi
+  done
+  if [[ -z "$best" ]]; then
+    up_err "$name: no file matching /$file_regex/ in $dir (download one first)"
+    return 1
+  fi
+  current=$(up_link_current "$dir" "$link")
+  up_log "$name: current=${current:-none} newest local file=$(basename "$best")"
+
+  if [[ "$UP_CHECK" -eq 1 ]]; then
+    if [[ -z "$current" ]]; then
+      up_log "Not installed; would install $(basename "$best")"
+    elif [[ "$current" == "$(basename "$best")" ]]; then
+      up_log "$name is up to date ($current)."
+    elif up_appimage_older "$current" "$(basename "$best")"; then
+      up_log "Update available: $current -> $(basename "$best")"
+    else
+      up_log "$name: newest local file is not newer than $current"
+    fi
+    return 0
+  fi
+  if [[ -n "$current" && "$current" == "$(basename "$best")" && "$UP_FORCE" -eq 0 ]]; then
+    up_log "$name is already up to date ($current)."
+    return 0
+  fi
+
+  [[ -n "${prune:-}" ]] && pextra=(--prune="$prune")
+  "$SELF_DIR/appimage-install" --dir "$dir" --link "$link" ${pextra[@]+"${pextra[@]}"} "$best" \
+    || { up_err "$name: appimage-install failed"; return 1; }
+  up_log "$name installed: $dir/$link -> $(up_link_current "$dir" "$link")"
+}
+
+run_one() { # name
+  local name="$1"
+  up_load_conf "$name" || { up_err "unknown updater '$name' (no $UPDATER_DIR/$name.conf)"; return 1; }
+  [[ -n "${type:-}" ]] || { up_err "$name: conf has no 'type'"; return 1; }
+  [[ -n "${pre_resolve:-}" ]] && "$pre_resolve"
+  case "$type" in
+    github-deb)      up_do_github_deb ;;
+    github-appimage) up_do_github_appimage ;;
+    url-appimage)    up_do_url_appimage ;;
+    manual-appimage) up_do_manual_appimage ;;
+    custom)          [[ -n "${hook:-}" ]] && "$hook" ;;
+    *) up_err "$name: unknown type '$type'"; return 1 ;;
+  esac
+}
+
+# --- main ---------------------------------------------------------------------
+
+main() {
+  local mode=run show_name="" n k
+  local -a names=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --list)     mode=list ;;
+      --validate) mode=validate ;;
+      --all)      mode=all ;;
+      --show)     mode=show; shift; [[ $# -gt 0 ]] || { up_err "--show needs a name"; exit 1; }; show_name="$1" ;;
+      -c|--check) UP_CHECK=1 ;;
+      -f|--force) UP_FORCE=1 ;;
+      -h|--help)  usage; exit 0 ;;
+      -*)         UP_EXTRA+=("$1") ;;
+      *)          names+=("$1") ;;
+    esac
+    shift
+  done
+
+  trap 'rm -rf ${UP_TMPDIRS[@]+"${UP_TMPDIRS[@]}"}' EXIT
+
+  case "$mode" in
+    list)
+      printf '%-14s %-18s %s\n' NAME TYPE DESCRIPTION
+      for n in $(up_all_names); do
+        up_load_conf "$n" || continue
+        printf '%-14s %-18s %s\n' "$name" "$type" "${description:-}"
+      done
+      ;;
+    validate)
+      local failed=0
+      for n in $(up_all_names); do
+        up_validate_one "$n" || failed=1
+      done
+      [[ "$failed" -eq 0 ]] && echo "all confs valid"
+      exit "$failed"
+      ;;
+    show)
+      up_load_conf "$show_name" || { up_err "unknown updater: $show_name"; exit 1; }
+      for k in "${CONF_KEYS[@]}"; do printf '%s=%s\n' "$k" "${!k:-}"; done
+      ;;
+    all)
+      local -a failed=()
+      for n in $(up_all_names); do
+        echo
+        if ! run_one "$n"; then failed+=("$n"); fi
+      done
+      echo
+      if [[ ${#failed[@]} -gt 0 ]]; then
+        up_err "failed: ${failed[*]}"
+        exit 1
+      fi
+      ;;
+    run)
+      if [[ ${#names[@]} -eq 0 ]]; then usage; exit 1; fi
+      local rc=0
+      for n in "${names[@]}"; do
+        [[ "$n" == "${names[0]}" ]] || echo
+        run_one "$n" || rc=1
+      done
+      exit "$rc"
+      ;;
+  esac
+}
+
+main "$@"

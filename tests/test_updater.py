@@ -1,0 +1,226 @@
+"""Tests for the update hub: bin/update, bin/appimage-install, bin/updaters.d.
+
+All offline — no network. Run from the repo root:
+    python3 -m unittest discover -s tests
+"""
+
+import os
+import subprocess
+import tempfile
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(REPO, "bin")
+UPDATE = os.path.join(BIN, "update")
+APPIMAGE_INSTALL = os.path.join(BIN, "appimage-install")
+
+
+def run(args, env=None):
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    return subprocess.run(args, capture_output=True, text=True, env=full_env)
+
+
+def mk_appimage(path):
+    """Minimal file with ELF magic so up_looks_like_appimage accepts it."""
+    with open(path, "wb") as fh:
+        fh.write(b"\x7fELF" + b"\0" * 64)
+
+
+class DeriveTest(unittest.TestCase):
+    CASES = {
+        "Handy_0.9.8_amd64.AppImage": "handy.AppImage",
+        "Handy_0.10.2_amd64.AppImage": "handy.AppImage",
+        "Cursor-3.30.14-x86_64.AppImage": "cursor.AppImage",
+        "Ghostty-1.4.0-x86_64.AppImage": "ghostty.AppImage",
+        "LM-Studio-0.4.2-2-x64.AppImage": "lm-studio.AppImage",
+        "maestro-0.15.2-x86_64.AppImage": "maestro.AppImage",
+        "BambuStudio_ubuntu24.04-v02.08.02.61-20260820225108.AppImage": "bambustudio.AppImage",
+        "BambuStudio_ubu24-v02.09.02.62-20261124164959.AppImage": "bambustudio.AppImage",
+    }
+
+    def test_derive(self):
+        files = list(self.CASES)
+        r = run([APPIMAGE_INSTALL, "--derive"] + files)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), [self.CASES[f] for f in files])
+
+
+class VersionTest(unittest.TestCase):
+    def _version(self, name):
+        r = run(["bash", "-c",
+                 'source "$1/lib/updater.sh"; up_appimage_version "$2"',
+                 "_", BIN, name])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_versions(self):
+        self.assertEqual(self._version("Handy_0.10.2_amd64.AppImage"), "0.10.2")
+        # v-prefixed token wins over the distro version
+        self.assertEqual(
+            self._version("BambuStudio_ubuntu24.04-v02.08.02.61-20260820225108.AppImage"),
+            "02.08.02.61")
+        self.assertEqual(self._version("LM-Studio-0.4.2-2-x64.AppImage"), "0.4.2")
+
+    def test_older(self):
+        def older(a, b):
+            r = run(["bash", "-c",
+                     'source "$1/lib/updater.sh"; up_appimage_older "$2" "$3"',
+                     "_", BIN, a, b])
+            return r.returncode == 0
+        self.assertTrue(older("Handy_0.9.8_amd64.AppImage", "Handy_0.10.2_amd64.AppImage"))
+        self.assertFalse(older("Handy_0.10.2_amd64.AppImage", "Handy_0.9.8_amd64.AppImage"))
+        self.assertFalse(older("Handy_0.10.2_amd64.AppImage", "Handy_0.10.2_amd64.AppImage"))
+        self.assertTrue(older(
+            "BambuStudio_ubuntu24.04-v02.08.02.61-x.AppImage",
+            "BambuStudio_ubu24-v02.09.02.62-y.AppImage"))
+
+
+class InstallPruneTest(unittest.TestCase):
+    def test_install_symlink_and_prune(self):
+        with tempfile.TemporaryDirectory() as d:
+            for v in ["0.5.0", "0.6.4", "0.9.8"]:
+                mk_appimage(os.path.join(d, f"Handy_{v}_amd64.AppImage"))
+            newest = os.path.join(d, "Handy_0.10.2_amd64.AppImage")
+            mk_appimage(newest)
+            os.symlink("Handy_0.9.8_amd64.AppImage", os.path.join(d, "handy.AppImage"))
+
+            r = run([APPIMAGE_INSTALL, "--dir", d, "--link", "handy.AppImage",
+                     "--prune=2", newest])
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            link = os.path.join(d, "handy.AppImage")
+            self.assertTrue(os.path.islink(link))
+            self.assertEqual(os.readlink(link), "Handy_0.10.2_amd64.AppImage")
+            remaining = set(os.listdir(d))
+            # keep the 2 newest versioned files plus the symlink
+            self.assertEqual(remaining, {
+                "handy.AppImage",
+                "Handy_0.10.2_amd64.AppImage",
+                "Handy_0.9.8_amd64.AppImage",
+            })
+            self.assertTrue(os.access(os.path.join(d, "Handy_0.10.2_amd64.AppImage"), os.X_OK))
+
+    def test_prune_never_touches_the_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            mk_appimage(os.path.join(d, "Handy_0.9.8_amd64.AppImage"))
+            newest = os.path.join(d, "Handy_0.10.2_amd64.AppImage")
+            mk_appimage(newest)
+            link = os.path.join(d, "handy.AppImage")
+            os.symlink("Handy_0.9.8_amd64.AppImage", link)
+            r = run([APPIMAGE_INSTALL, "--dir", d, "--link", "handy.AppImage",
+                     "--prune=1", newest])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(os.path.islink(link))
+            self.assertEqual(os.readlink(link), "Handy_0.10.2_amd64.AppImage")
+            self.assertEqual(set(os.listdir(d)), {"handy.AppImage", "Handy_0.10.2_amd64.AppImage"})
+
+    def test_dry_run_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "Handy_0.10.2_amd64.AppImage")
+            mk_appimage(f)
+            before = sorted(os.listdir(d))
+            r = run([APPIMAGE_INSTALL, "--dry-run", "--dir", d, f])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("would install", r.stdout)
+            self.assertEqual(sorted(os.listdir(d)), before)
+
+    def test_rejects_non_appimage(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "fake.AppImage")
+            with open(f, "wb") as fh:
+                fh.write(b"this is not an elf")
+            r = run([APPIMAGE_INSTALL, "--dir", d, f])
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("not an AppImage", r.stderr)
+
+
+class UpdateCliTest(unittest.TestCase):
+    ALL = ["antigravity", "bambustudio", "cursor", "espanso", "ghostty",
+           "handy", "lm-studio", "maestro", "rustdesk"]
+
+    def test_list(self):
+        r = run([UPDATE, "--list"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in self.ALL:
+            self.assertIn(name, r.stdout)
+
+    def test_validate(self):
+        r = run([UPDATE, "--validate"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("all confs valid", r.stdout)
+
+    def test_show(self):
+        r = run([UPDATE, "--show", "handy"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("type=github-appimage", r.stdout)
+        self.assertIn("repo=cjpais/Handy", r.stdout)
+        self.assertIn("link=handy.AppImage", r.stdout)
+
+    def test_unknown_name_fails(self):
+        r = run([UPDATE, "no-such-app"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unknown updater", r.stderr)
+
+    def test_manual_appimage_end_to_end(self):
+        """manual-appimage conf against a temp UPDATER_DIR: install + check + prune."""
+        with tempfile.TemporaryDirectory() as t:
+            confs = os.path.join(t, "confs")
+            images = os.path.join(t, "images")
+            os.makedirs(confs)
+            os.makedirs(images)
+            with open(os.path.join(confs, "testapp.conf"), "w") as fh:
+                fh.write(
+                    "type=manual-appimage\n"
+                    f"dir={images}\n"
+                    "link=testapp.AppImage\n"
+                    'file_regex="^TestApp-[0-9].*\\\\.AppImage$"\n'
+                    "prune=1\n"
+                    "description=test\n"
+                )
+            mk_appimage(os.path.join(images, "TestApp-1.0.0-x86_64.AppImage"))
+            newest = os.path.join(images, "TestApp-2.0.0-x86_64.AppImage")
+            mk_appimage(newest)
+            env = {"UPDATER_DIR": confs}
+
+            # check: nothing installed yet
+            r = run([UPDATE, "testapp", "-c"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Not installed", r.stdout)
+
+            # install newest local file
+            r = run([UPDATE, "testapp"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            link = os.path.join(images, "testapp.AppImage")
+            self.assertEqual(os.readlink(link), "TestApp-2.0.0-x86_64.AppImage")
+            # prune=1 keeps only the newest
+            self.assertEqual(set(os.listdir(images)),
+                             {"testapp.AppImage", "TestApp-2.0.0-x86_64.AppImage"})
+
+            # check again: up to date
+            r = run([UPDATE, "testapp", "-c"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("up to date", r.stdout)
+
+            # drop in a newer file -> check reports it, install swaps it in
+            newer = os.path.join(images, "TestApp-3.0.0-x86_64.AppImage")
+            mk_appimage(newer)
+            r = run([UPDATE, "testapp", "-c"], env=env)
+            self.assertIn("Update available", r.stdout)
+            r = run([UPDATE, "testapp"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(os.readlink(link), "TestApp-3.0.0-x86_64.AppImage")
+            self.assertEqual(set(os.listdir(images)),
+                             {"testapp.AppImage", "TestApp-3.0.0-x86_64.AppImage"})
+
+    def test_wrappers_delegate(self):
+        # each legacy wrapper must exec the dispatcher (which prints its usage on -h)
+        for wrapper in ["update-rustdesk.sh", "update-espanso.sh", "update-antigravity.sh"]:
+            r = run([os.path.join(BIN, wrapper), "-h"])
+            self.assertEqual(r.returncode, 0, f"{wrapper}: {r.stderr}")
+            self.assertIn("--list", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

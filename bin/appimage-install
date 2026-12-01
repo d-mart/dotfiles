@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# appimage-install — install AppImages into a directory behind a stable symlink.
+# The link name is derived from the filename (Handy_0.9.8_amd64.AppImage ->
+# handy.AppImage); old versions can be pruned; the app can be launched.
+#
+# Usage:
+#   appimage-install [options] <AppImage-file>...
+#     --dir DIR      Install directory (default: ~/appimages)
+#     --link NAME    Symlink name (default: derived from the filename)
+#     --prune[=N]    Delete older versioned files of this app, keeping N newest (default 2)
+#     --launch       Launch after installing (--no-sandbox except for known exceptions)
+#     --dry-run      Print what would happen, change nothing
+#     --derive       Print the derived symlink name for each argument, change nothing
+#     -h|--help      Show this help
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/updater.sh
+source "$SELF_DIR/lib/updater.sh"
+
+DIR="${APPIMAGE_DIR:-$HOME/appimages}"
+LINK=""
+PRUNE=""
+LAUNCH=0
+DRY_RUN=0
+DERIVE_ONLY=0
+FILES=()
+
+# Apps that reject --no-sandbox get launched without it.
+NO_SANDBOX_EXCEPTIONS="bambustudio ghostty"
+
+usage() {
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# Handy_0.9.8_amd64 -> handy ; LM-Studio-0.4.2-2-x64 -> lm-studio ;
+# BambuStudio_ubuntu24.04-v02.08.02.61-2026... -> bambustudio ; ...
+derive_link_name() {
+  local n="$1"
+  n="${n%.AppImage}"
+  n=$(printf '%s' "$n" | tr '[:upper:]' '[:lower:]')
+  # Drop trailing separator+segment while the segment is an arch/distro/version token.
+  n=$(printf '%s' "$n" | sed -E ':a; s/[-_.](x86_64|x64|amd64|aarch64|arm64|ubu[0-9]+|ubuntu[0-9.]+|v?[0-9][0-9a-zA-Z.]*(-[0-9]+)*)$//; ta')
+  printf '%s.AppImage' "$n"
+}
+
+prune_old() { # dir link_base keep
+  local d="$1" base="$2" keep="$3" f b i remove
+  base="${base%.AppImage}"
+  local -a candidates=() sorted=()
+  for f in "$d"/*.AppImage; do
+    # Skip symlinks (the *.AppImage glob matches the link itself).
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    b=$(derive_link_name "$(basename "$f")")
+    [[ "$b" == "$base.AppImage" ]] && candidates+=("$f")
+  done
+  local count=${#candidates[@]}
+  (( count <= keep )) && return 0
+  mapfile -t sorted < <(printf '%s\n' "${candidates[@]}" | sort -V)
+  remove=$(( count - keep ))
+  for (( i = 0; i < remove; i++ )); do
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf 'would remove %s\n' "${sorted[$i]}"
+    else
+      rm -f "${sorted[$i]}"
+      printf 'removed %s\n' "${sorted[$i]}"
+    fi
+  done
+}
+
+launch() { # link base
+  case " $NO_SANDBOX_EXCEPTIONS " in
+    *" $2 "*) "$1" ;;
+    *)        "$1" --no-sandbox ;;
+  esac
+}
+
+install_one() {
+  local f="$1" base link dest
+  base=$(basename "$f")
+  link="${LINK:-$(derive_link_name "$base")}"
+  dest="$DIR/$base"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf 'would install %s -> %s (symlink %s)\n' "$f" "$dest" "$DIR/$link"
+  else
+    up_looks_like_appimage "$f" || { up_err "$f is not an AppImage (ELF magic missing)"; exit 1; }
+    mkdir -p "$DIR"
+    chmod +x "$f"
+    if [[ "$(readlink -f "$f")" != "$(readlink -f "$dest")" ]]; then
+      mv -f "$f" "$dest" 2>/dev/null || { cp -f "$f" "$dest" && rm -f "$f"; } # cross-device tmp
+    fi
+    chmod +x "$dest"
+    ln -sfn "$base" "$DIR/$link"
+    printf 'installed %s -> %s\n' "$dest" "$DIR/$link"
+  fi
+
+  if [[ -n "$PRUNE" ]]; then prune_old "$DIR" "$link" "$PRUNE"; fi
+  if [[ "$LAUNCH" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
+    launch "$DIR/$link" "${link%.AppImage}"
+  fi
+}
+
+main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dir)      DIR="$2"; shift 2 ;;
+      --link)     LINK="$2"; shift 2 ;;
+      --prune)    PRUNE=2; shift ;;
+      --prune=*)  PRUNE="${1#--prune=}"; shift ;;
+      --launch)   LAUNCH=1; shift ;;
+      --dry-run)  DRY_RUN=1; shift ;;
+      --derive)   DERIVE_ONLY=1; shift ;;
+      -h|--help)  usage; exit 0 ;;
+      -*)         up_err "unknown option: $1"; usage >&2; exit 1 ;;
+      *)          FILES+=("$1"); shift ;;
+    esac
+  done
+
+  if [[ "$DERIVE_ONLY" -eq 1 ]]; then
+    local f
+    for f in ${FILES[@]+"${FILES[@]}"}; do
+      printf '%s\n' "$(derive_link_name "$(basename "$f")")"
+    done
+    exit 0
+  fi
+
+  if [[ ${#FILES[@]} -eq 0 ]]; then
+    usage >&2
+    exit 1
+  fi
+
+  local f
+  for f in "${FILES[@]}"; do
+    [[ -f "$f" ]] || { up_err "file not found: $f"; exit 1; }
+    install_one "$f"
+  done
+}
+
+main "$@"

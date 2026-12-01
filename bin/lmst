@@ -1,0 +1,2 @@
+# start lmstudio from the current AppImage symlink (kept up to date by `update lm-studio`)
+~/appimages/lm-studio.AppImage --no-sandbox

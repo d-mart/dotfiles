@@ -35,6 +35,37 @@ sets OS defaults, etc.), then `deploy.sh`:
 | `loadable_configs/` | App configs that aren't auto-deployed — Alfred workflow, Keyboard Maestro macros, a Firefox profile overlay, VSCodium settings. Import these into the relevant app by hand when setting it up. |
 | `Brewfile` | macOS package list, installed by `mac-setup.sh` via `brew bundle`. |
 
+## Update hub (`bin/update`)
+
+Apps that update outside apt are managed centrally. The inventory is
+`bin/updaters.d/*.conf` — one small file per app — and there is no separate
+state to maintain: installed versions are probed live (dpkg status, AppImage
+symlink targets, `product.json`), so `update --all -c` is always accurate.
+
+```
+update --list              # what's managed, and of what type
+update --all -c            # check everything for available updates
+update handy               # install/update one app
+update handy -c            # check only (-f forces a reinstall)
+update --validate          # offline sanity check of every conf
+update --show handy        # resolved config for one app
+```
+
+Conf types: `github-deb` / `github-appimage` (latest GitHub release asset
+matched by `asset_regex`), `url-appimage` (a vendor "latest" URL),
+`manual-appimage` (you download the file into `~/appimages`, the tool installs
+the newest local one), and `custom` (full logic in a hook in
+`bin/lib/updater-hooks.sh` — e.g. espanso's setcap/service re-apply, or
+antigravity's atomic `/opt` swap).
+
+AppImages land in `~/appimages` behind a stable symlink derived from the
+filename (`Handy_0.9.8_amd64.AppImage` → `handy.AppImage`); `prune=N` in the
+conf keeps only the N newest files. `bin/appimage-install` is the underlying
+installer (`--derive`, `--dry-run`, `--prune`, `--launch`). The old
+`update-rustdesk` / `update-espanso` / `update-antigravity` commands still work
+as thin wrappers. Adding a new app = dropping one small conf into
+`bin/updaters.d/`.
+
 ## What `deploy.sh` does
 
 1. Symlinks the top-level file/dir lists into `$HOME` (backing up any real
