@@ -4,7 +4,8 @@
 # live, so there is no separate state to drift out of sync.
 #
 # Usage:
-#   update --list               list all updaters
+#   update --list               list updaters + installed version (offline)
+#   update --status [name...]   installed vs available for one/all (network)
 #   update --validate           offline sanity-check every conf
 #   update --show <name>        print the resolved config for <name>
 #   update <name>...            update one or more apps
@@ -27,14 +28,14 @@ UP_FORCE=0
 UP_EXTRA=()
 
 usage() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # --- conf loading / validation ----------------------------------------------
 
 CONF_KEYS=(name type repo asset_regex latest_url url_json_key pkg dir link file_regex
-           prune version_match pre_resolve post_install current_hook hook
-           install_dir product_json download_page description)
+           prune version_match pre_resolve post_install current_hook latest_hook
+           hook install_dir product_json download_page description)
 
 up_load_conf() { # name
   local f="$UPDATER_DIR/$1.conf" k
@@ -84,6 +85,71 @@ up_validate_one() { # name — offline checks; prints ok/FAIL lines
 up_all_names() {
   local f
   for f in "$UPDATER_DIR"/*.conf; do basename "$f" .conf; done | sort
+}
+
+# --- probes (no installs; used by --list / --status) -------------------------
+
+# Newest local *.AppImage in $dir matching $file_regex (basename), or empty.
+up_latest_manual() {
+  local f best=""
+  for f in "$dir"/*.AppImage; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    if printf '%s' "$(basename "$f")" | grep -Eq "$file_regex"; then
+      if [[ -z "$best" ]] || up_appimage_older "$best" "$(basename "$f")"; then
+        best=$(basename "$f")
+      fi
+    fi
+  done
+  printf '%s' "$best"
+}
+
+up_probe_current() { # sets PROBE_CURRENT from live installed state (offline)
+  PROBE_CURRENT=""
+  [[ -n "${pre_resolve:-}" ]] && "$pre_resolve" >/dev/null 2>&1
+  if [[ -n "${current_hook:-}" ]]; then
+    PROBE_CURRENT=$("$current_hook")
+  elif [[ "$type" == github-deb ]]; then
+    PROBE_CURRENT=$(up_dpkg_current "$pkg")
+  elif [[ "$type" == github-appimage || "$type" == url-appimage || "$type" == manual-appimage ]]; then
+    PROBE_CURRENT=$(up_link_current "$dir" "$link")
+  fi
+}
+
+up_probe_latest() { # sets PROBE_LATEST (network for github/url types); 1 on failure
+  PROBE_LATEST=""
+  case "$type" in
+    github-deb)
+      PROBE_LATEST=$(up_github_latest_asset "$repo" "$asset_regex" | cut -f1) ;;
+    github-appimage)
+      PROBE_LATEST=$(up_github_latest_asset "$repo" "$asset_regex" | cut -f2 | xargs basename) ;;
+    url-appimage)
+      local u="$latest_url"
+      if [[ -n "${url_json_key:-}" ]]; then
+        u=$(up_resolve_json_url "$latest_url" "$url_json_key") || return 1
+      fi
+      PROBE_LATEST=$(up_resolve_url_filename "$u") ;;
+    manual-appimage)
+      # No local file yet is a valid state ("not installed"), not an error.
+      PROBE_LATEST=$(up_latest_manual)
+      return 0 ;;
+    custom)
+      [[ -n "${latest_hook:-}" ]] && PROBE_LATEST=$("$latest_hook") ;;
+  esac
+  [[ -n "$PROBE_LATEST" ]]
+}
+
+up_state() { # current latest -> up to date | UPDATE AVAILABLE | not installed
+  local cur="$1" lat="$2"
+  [[ -z "$cur" ]] && { echo "not installed"; return; }
+  [[ -z "$lat" ]] && { echo "unknown"; return; }
+  case "$type" in
+    github-deb)
+      if up_version_eq "$cur" "$lat" "$version_match"; then echo "up to date"; else echo "UPDATE AVAILABLE"; fi ;;
+    github-appimage|url-appimage|manual-appimage)
+      if up_appimage_older "$cur" "$lat"; then echo "UPDATE AVAILABLE"; else echo "up to date"; fi ;;
+    custom)
+      if [[ "$cur" == "${lat%%-*}"* || "$cur" == "$lat" ]]; then echo "up to date"; else echo "UPDATE AVAILABLE"; fi ;;
+  esac
 }
 
 # --- per-type runners ---------------------------------------------------------
@@ -203,21 +269,14 @@ up_do_url_appimage() {
 }
 
 up_do_manual_appimage() {
-  local f best current
+  local best current
   local -a pextra=()
-  best=""
-  for f in "$dir"/*.AppImage; do
-    [[ -e "$f" ]] || continue
-    if printf '%s' "$(basename "$f")" | grep -Eq "$file_regex"; then
-      if [[ -z "$best" ]] || up_appimage_older "$(basename "$best")" "$(basename "$f")"; then
-        best="$f"
-      fi
-    fi
-  done
+  best=$(up_latest_manual)
   if [[ -z "$best" ]]; then
     up_err "$name: no file matching /$file_regex/ in $dir (download one first)"
     return 1
   fi
+  best="$dir/$best"
   current=$(up_link_current "$dir" "$link")
   up_log "$name: current=${current:-none} newest local file=$(basename "$best")"
 
@@ -268,6 +327,7 @@ main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --list)     mode=list ;;
+      --status)   mode=status ;;
       --validate) mode=validate ;;
       --all)      mode=all ;;
       --show)     mode=show; shift; [[ $# -gt 0 ]] || { up_err "--show needs a name"; exit 1; }; show_name="$1" ;;
@@ -284,11 +344,34 @@ main() {
 
   case "$mode" in
     list)
-      printf '%-14s %-18s %s\n' NAME TYPE DESCRIPTION
+      printf '%-14s %-18s %-32s %s\n' NAME TYPE INSTALLED DESCRIPTION
       for n in $(up_all_names); do
         up_load_conf "$n" || continue
-        printf '%-14s %-18s %s\n' "$name" "$type" "${description:-}"
+        up_probe_current
+        printf '%-14s %-18s %-32s %s\n' "$name" "$type" "${PROBE_CURRENT:-none}" "${description:-}"
       done
+      ;;
+    status)
+      local -a targets=()
+      if [[ ${#names[@]} -gt 0 ]]; then targets=("${names[@]}"); else targets=($(up_all_names)); fi
+      printf '%-14s %-32s %-32s %s\n' NAME INSTALLED LATEST STATE
+      local fails=0 state
+      for n in "${targets[@]}"; do
+        if ! up_load_conf "$n"; then
+          printf '%-14s %s\n' "$n" "unknown updater"
+          fails=1
+          continue
+        fi
+        up_probe_current
+        if up_probe_latest; then
+          state=$(up_state "$PROBE_CURRENT" "$PROBE_LATEST")
+          printf '%-14s %-32s %-32s %s\n' "$name" "${PROBE_CURRENT:-none}" "$PROBE_LATEST" "$state"
+        else
+          printf '%-14s %-32s %-32s %s\n' "$name" "${PROBE_CURRENT:-none}" "?" "error resolving latest"
+          fails=1
+        fi
+      done
+      exit "$fails"
       ;;
     validate)
       local failed=0

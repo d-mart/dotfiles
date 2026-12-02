@@ -142,8 +142,46 @@ class UpdateCliTest(unittest.TestCase):
     def test_list(self):
         r = run([UPDATE, "--list"])
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("INSTALLED", r.stdout.splitlines()[0])
         for name in self.ALL:
             self.assertIn(name, r.stdout)
+
+    def test_status_manual_offline(self):
+        """--status against a temp UPDATER_DIR with a manual conf (no network)."""
+        with tempfile.TemporaryDirectory() as t:
+            confs = os.path.join(t, "confs")
+            images = os.path.join(t, "images")
+            os.makedirs(confs)
+            os.makedirs(images)
+            with open(os.path.join(confs, "testapp.conf"), "w") as fh:
+                fh.write(
+                    "type=manual-appimage\n"
+                    f"dir={images}\n"
+                    "link=testapp.AppImage\n"
+                    'file_regex="^TestApp-[0-9].*\\\\.AppImage$"\n'
+                    "description=test\n"
+                )
+            env = {"UPDATER_DIR": confs}
+
+            # nothing local yet -> not installed
+            r = run([UPDATE, "--status"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("testapp", r.stdout)
+            self.assertIn("not installed", r.stdout)
+
+            # drop two local files -> newest shown, state computed
+            mk_appimage(os.path.join(images, "TestApp-1.0.0-x86_64.AppImage"))
+            mk_appimage(os.path.join(images, "TestApp-2.0.0-x86_64.AppImage"))
+            os.symlink("TestApp-1.0.0-x86_64.AppImage", os.path.join(images, "testapp.AppImage"))
+            r = run([UPDATE, "--status", "testapp"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("TestApp-1.0.0-x86_64.AppImage", r.stdout)
+            self.assertIn("TestApp-2.0.0-x86_64.AppImage", r.stdout)
+            self.assertIn("UPDATE AVAILABLE", r.stdout)
+
+            # single-name unknown -> fails
+            r = run([UPDATE, "--status", "nope"], env=env)
+            self.assertNotEqual(r.returncode, 0)
 
     def test_validate(self):
         r = run([UPDATE, "--validate"])

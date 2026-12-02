@@ -74,18 +74,14 @@ antigravity_current_version() {
   fi
 }
 
-antigravity_update() {
-  local current latest_ver latest_short url arch_key resolved tmp archive extracted newver confirm
-  current=$(antigravity_current_version)
-  up_log "Currently installed Antigravity version: $current"
-
+# Scrape the official download page; prints "<version>\t<url>".
+antigravity_resolve() {
+  local arch_key
   case "$ARCH" in
     x86_64)  arch_key=linux-x64 ;;
     aarch64) arch_key=linux-arm ;;
   esac
-
-  up_log "Checking latest release on $download_page..."
-  resolved=$(python3 - "$download_page" "$arch_key" <<'PY'
+  python3 - "$download_page" "$arch_key" <<'PY'
 import re, sys, urllib.request
 url, arch_key = sys.argv[1], sys.argv[2]
 req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
@@ -99,7 +95,17 @@ download_url = matches[0]
 m = re.search(r'/stable/([^/]+)/', download_url) or re.search(r'/([^/]+)/' + re.escape(arch_key), download_url)
 print(f"{m.group(1) if m else 'latest'}\t{download_url}")
 PY
-  ) || { up_err "Failed to resolve latest Antigravity download."; return 1; }
+}
+
+antigravity_latest() { antigravity_resolve | cut -f1; }
+
+antigravity_update() {
+  local current latest_ver latest_short url resolved tmp archive extracted newver confirm
+  current=$(antigravity_current_version)
+  up_log "Currently installed Antigravity version: $current"
+
+  up_log "Checking latest release on $download_page..."
+  resolved=$(antigravity_resolve) || { up_err "Failed to resolve latest Antigravity download."; return 1; }
   latest_ver=$(printf '%s' "$resolved" | cut -f1)
   url=$(printf '%s' "$resolved" | cut -f2)
   latest_short=${latest_ver%%-*}

@@ -43,8 +43,10 @@ state to maintain: installed versions are probed live (dpkg status, AppImage
 symlink targets, `product.json`), so `update --all -c` is always accurate.
 
 ```
-update --list              # what's managed, and of what type
-update --all -c            # check everything for available updates
+update --list              # what's managed + installed version (offline)
+update --status            # installed vs available for ALL apps (one table)
+update --status cursor     # same, for one app
+update --all -c            # check everything, verbose per-app output
 update handy               # install/update one app
 update handy -c            # check only (-f forces a reinstall)
 update --validate          # offline sanity check of every conf
