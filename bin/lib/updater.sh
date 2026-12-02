@@ -119,6 +119,30 @@ except Exception:
 ' "$2"
 }
 
+# Nested lookup in a JSON manifest: print "url<TAB>sha256" for targets[$2]
+# of the JSON document at URL $1 (e.g. releases.herdr.dev/app/latest.json).
+up_manifest_target() {
+  curl -fsSL --max-time 30 "$1" | python3 -c '
+import json, sys
+try:
+    t = json.load(sys.stdin)["targets"][sys.argv[1]]
+    print(t["url"] + "\t" + t["sha256"])
+except Exception:
+    sys.exit(1)
+' "$2"
+}
+
+# True if the sha256 of file $1 equals $2 (hex, lowercase).
+up_verify_sha256() {
+  local got
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$1" | cut -d' ' -f1)
+  else
+    got=$(shasum -a 256 "$1" | cut -d' ' -f1)
+  fi
+  [[ "$got" == "$2" ]]
+}
+
 up_looks_like_appimage() { # ELF magic check
   [[ -f "$1" && -s "$1" && "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]]
 }

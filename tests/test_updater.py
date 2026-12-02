@@ -135,9 +135,27 @@ class InstallPruneTest(unittest.TestCase):
             self.assertIn("not an AppImage", r.stderr)
 
 
+class Sha256Test(unittest.TestCase):
+    def _verify(self, content, want):
+        import hashlib
+        with tempfile.TemporaryDirectory() as t:
+            f = os.path.join(t, "f.bin")
+            with open(f, "wb") as fh:
+                fh.write(content)
+            digest = hashlib.sha256(content).hexdigest()
+            r = run(["bash", "-c",
+                     'source "$1/lib/updater.sh"; up_verify_sha256 "$2" "$3"',
+                     "_", BIN, f, digest if want else "0" * 64])
+            return r.returncode
+
+    def test_verify(self):
+        self.assertEqual(self._verify(b"hello herdr", True), 0)
+        self.assertNotEqual(self._verify(b"hello herdr", False), 0)
+
+
 class UpdateCliTest(unittest.TestCase):
     ALL = ["antigravity", "bambustudio", "cursor", "espanso", "ghostty",
-           "handy", "lm-studio", "rustdesk"]
+           "handy", "herdr-app", "lm-studio", "rustdesk"]
 
     def test_list(self):
         r = run([UPDATE, "--list"])
@@ -264,6 +282,111 @@ class UpdateCliTest(unittest.TestCase):
             self.assertEqual(os.readlink(link), "TestApp-3.0.0-x86_64.AppImage")
             self.assertEqual(set(os.listdir(images)),
                              {"testapp.AppImage", "TestApp-3.0.0-x86_64.AppImage"})
+
+    def test_herdr_app_end_to_end(self):
+        """herdr-app custom conf against a temp UPDATER_DIR + file:// manifest:
+        sha256-verified tarball swap, symlink + desktop entry, check, update,
+        and checksum-failure rollback. Fully offline."""
+        import hashlib
+        import json
+        import platform
+        import tarfile
+
+        arch = {"x86_64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}[
+            platform.machine()]
+        target = f"linux-{arch}"
+
+        def make_payload(t, version):
+            """Build a fake herdr-app tarball; returns (tarball_path, sha256)."""
+            pdir = os.path.join(t, f"payload-{version}")
+            appdir = os.path.join(pdir, "herdr-app")
+            os.makedirs(appdir)
+            exe = os.path.join(appdir, "herdr-app")
+            with open(exe, "w") as fh:
+                fh.write(f'#!/bin/sh\necho "herdr-app {version}"\n')
+            os.chmod(exe, 0o755)
+            with open(os.path.join(appdir, "herdr-app.svg"), "w") as fh:
+                fh.write("<svg/>")
+            tar_path = os.path.join(t, f"herdr-app-{version}.tar.gz")
+            with tarfile.open(tar_path, "w:gz") as tar:
+                tar.add(appdir, arcname="herdr-app")
+            with open(tar_path, "rb") as fh:
+                return tar_path, hashlib.sha256(fh.read()).hexdigest()
+
+        def write_manifest(t, version, sha, url):
+            m = {"version": version, "core_min": "0.0.1",
+                 "targets": {target: {"url": url, "sha256": sha}}}
+            mpath = os.path.join(t, "latest.json")
+            with open(mpath, "w") as fh:
+                json.dump(m, fh)
+            return mpath
+
+        with tempfile.TemporaryDirectory() as t:
+            home = os.path.join(t, "home")
+            confs = os.path.join(t, "confs")
+            os.makedirs(os.path.join(home, ".local", "bin"))
+            os.makedirs(confs)
+            install_dir = os.path.join(home, ".local", "share", "herdr-app")
+
+            tar1, sha1 = make_payload(t, "9.9.9")
+            mpath = write_manifest(t, "9.9.9", sha1, "file://" + tar1)
+            with open(os.path.join(confs, "herdr-app.conf"), "w") as fh:
+                fh.write(
+                    "type=custom\n"
+                    "hook=herdr_app_update\n"
+                    "current_hook=herdr_app_current\n"
+                    "latest_hook=herdr_app_latest\n"
+                    f"latest_url=file://{mpath}\n"
+                    f"install_dir={install_dir}\n"
+                    f"dir={home}/.local/bin\n"
+                    "link=herdr-app\n"
+                    'description=test\n'
+                )
+            env = {"UPDATER_DIR": confs, "HOME": home,
+                   "XDG_DATA_HOME": os.path.join(home, ".local", "share")}
+
+            # check: nothing installed yet
+            r = run([UPDATE, "herdr-app", "-c"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Not installed", r.stdout)
+
+            # install
+            r = run([UPDATE, "herdr-app"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("now at 9.9.9", r.stdout)
+            self.assertTrue(os.access(os.path.join(install_dir, "herdr-app"), os.X_OK))
+            link = os.path.join(home, ".local", "bin", "herdr-app")
+            self.assertEqual(os.readlink(link), os.path.join(install_dir, "herdr-app"))
+            desktop = os.path.join(home, ".local", "share", "applications",
+                                   "herdr-app.desktop")
+            self.assertTrue(os.path.isfile(desktop))
+            self.assertIn(f"Exec={link}", open(desktop).read())
+            self.assertTrue(os.path.isfile(os.path.join(
+                home, ".local", "share", "icons", "hicolor", "scalable", "apps",
+                "herdr-app.svg")))
+
+            # check again: up to date
+            r = run([UPDATE, "herdr-app", "-c"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("up to date", r.stdout)
+
+            # newer fixture -> check reports it, update swaps it in
+            tar2, sha2 = make_payload(t, "9.9.10")
+            write_manifest(t, "9.9.10", sha2, "file://" + tar2)
+            r = run([UPDATE, "herdr-app", "-c"], env=env)
+            self.assertIn("Update available: 9.9.9 -> 9.9.10", r.stdout)
+            r = run([UPDATE, "herdr-app"], env=env)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("now at 9.9.10", r.stdout)
+            self.assertFalse(os.path.exists(install_dir + ".bak"))
+
+            # bad checksum -> fails, previous install untouched
+            write_manifest(t, "9.9.10", "0" * 64, "file://" + tar2)
+            r = run([UPDATE, "herdr-app", "-f"], env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("checksum mismatch", r.stderr)
+            r = run([UPDATE, "herdr-app", "-c"], env=env)
+            self.assertIn("up to date (9.9.10)", r.stdout)
 
     def test_wrappers_delegate(self):
         # each legacy wrapper must exec the dispatcher (which prints its usage on -h)

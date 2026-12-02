@@ -72,8 +72,14 @@ up_validate_one() { # name — offline checks; prints ok/FAIL lines
       [[ $? -eq 2 ]] && { echo "FAIL $n: invalid regex in $k: $v"; errors=1; }
     fi
   done
-  if [[ "$type" == custom ]] && ! declare -F "$hook" >/dev/null; then
-    echo "FAIL $n: hook function '$hook' not defined in lib/updater-hooks.sh"; errors=1
+  if [[ "$type" == custom ]]; then
+    for k in hook current_hook latest_hook; do
+      v="${!k:-}"
+      if [[ -n "$v" ]] && ! declare -F "$v" >/dev/null; then
+        echo "FAIL $n: $k function '$v' not defined in lib/updater-hooks.sh"; errors=1
+      fi
+    done
+    [[ -z "${hook:-}" ]] && { echo "FAIL $n: custom type needs 'hook'"; errors=1; }
   fi
   if [[ "$type" == github-appimage || "$type" == manual-appimage || "$type" == url-appimage ]]; then
     [[ "$link" == *.AppImage ]] || { echo "FAIL $n: link should end in .AppImage"; errors=1; }
