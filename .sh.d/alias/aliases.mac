@@ -7,3 +7,6 @@ function ntfy() {
   # osascript -e "display notification \"Command done\" with title \"$@\""
   terminal-notifier -title "Terminal" -message "$@"
 }
+
+# Nebula/WireGuard switcher (tools/macos-vpn); lives outside PATH
+[ -x /usr/local/libexec/nebula-mesh/vpnctl ] && alias vpnctl=/usr/local/libexec/nebula-mesh/vpnctl
