@@ -14,18 +14,20 @@
 #                    VPN off, DNS/proxies to automatic, route table flushed,
 #                    DNS cache flushed, Wi-Fi power-cycled, DHCP renewed; then
 #                    re-check. One confirmation, one sudo password.
+#   netdiag --nuke --dry-run   show exactly what --nuke would run; change nothing
 #
 # Report: ~/netdiag-YYYYmmdd-HHMMSS.log -- keep it, it is the evidence.
 # Everything has a timeout; the whole run takes ~30-60 s when offline.
 # Written for macOS /bin/bash 3.2; Linux gets the generic checks.
 
-FIX=0 QUIET=0 NUKE=0
+FIX=0 QUIET=0 NUKE=0 DRY=0
 for a in "$@"; do
 	case $a in
 		--fix) FIX=1 ;;
 		--nuke) NUKE=1 ;;
+		-n|--dry-run) DRY=1 ;;
 		-q|--quiet) QUIET=1 ;;
-		-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) echo "netdiag: unknown option $a" >&2; exit 2 ;;
 	esac
 done
@@ -450,37 +452,74 @@ else
 fi
 
 # ---------------------------------------------------------------- --nuke
+# run: execute (output to the report), or with --dry-run only show it.
+run() {
+	if [ "$DRY" = 1 ]; then
+		local q="" a
+		for a in "$@"; do case $a in *[!A-Za-z0-9_./:=@+-]*) q="$q '$a'" ;; *) q="$q $a" ;; esac; done
+		say "      ${D}would run:${N}$q"
+	else "$@"; fi
+}
 nuke() {
 	local svc t i
-	say ""; say "${B}== NUKE${N}"
-	sudo -v </dev/tty || { bad "need sudo"; return 1; }
+	say ""; say "${B}== NUKE${N}$( [ "$DRY" = 1 ] && echo ' (dry run: nothing is changed)')"
+	if [ "$DRY" = 0 ]; then sudo -v </dev/tty || { bad "need sudo"; return 1; }; fi
 	step() { say "  ${B}>${N} $*"; }
 	step "all VPNs off"
-	[ -x "$VPNCTL" ] && "$VPNCTL" off
-	for i in mesh home vps; do sudo launchctl bootout "system/net.dmartinez.nebula-$i" 2>/dev/null; done
-	sudo pkill -x nebula 2>/dev/null
-	scutil --nc list 2>/dev/null | sed -nE 's/.*\((Connected|Connecting)\).*"([^"]+)".*/\2/p' | while IFS= read -r t; do scutil --nc stop "$t"; done
-	command -v tailscale >/dev/null && tmo 8 tailscale down 2>/dev/null
-	step "DNS, search domains and proxies -> automatic/off on every network service"
-	networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | sed 's/^\*//' | while IFS= read -r svc; do
-		sudo networksetup -setdnsservers "$svc" Empty
-		sudo networksetup -setsearchdomains "$svc" Empty
-		for t in setwebproxystate setsecurewebproxystate setsocksfirewallproxystate setautoproxystate setproxyautodiscovery; do
-			sudo networksetup -$t "$svc" off 2>/dev/null
+	[ -x "$VPNCTL" ] && run "$VPNCTL" off
+	if pgrep -x nebula >/dev/null; then
+		for i in mesh home vps; do run sudo launchctl bootout "system/net.dmartinez.nebula-$i"; done
+		run sudo pkill -x nebula
+	fi
+	# Tailscale's extension reads "Connected" even when stopped: handled below.
+	while IFS= read -r t; do [ -n "$t" ] && run scutil --nc stop "$t"; done <<EOF
+$(scutil --nc list 2>/dev/null | grep -v 'io\.tailscale' | sed -nE 's/.*\((Connected|Connecting)\).*"([^"]+)".*/\2/p')
+EOF
+	if command -v tailscale >/dev/null; then
+		case $(tmo 4 tailscale status 2>&1 | head -1) in
+			*stopped*|*"not running"*|*NeedsLogin*|"") ;;
+			*) run tailscale down ;;
+		esac
+	fi
+	step "DNS, search domains and proxies -> automatic/off, where set"
+	# Only physical services (VPN entries belong to their apps), and only the
+	# settings that are actually non-default.
+	vpn_svcs=$(scutil --nc list 2>/dev/null | sed -nE 's/.*"([^"]+)".*/\1/p')
+	n_clean=0
+	while IFS= read -r svc; do
+		[ -n "$svc" ] || continue
+		printf '%s\n' "$vpn_svcs" | grep -qxF "$svc" && continue
+		touched=0
+		case $(networksetup -getdnsservers "$svc" 2>/dev/null) in *"aren't any"*|"") ;; *) run sudo networksetup -setdnsservers "$svc" Empty; touched=1 ;; esac
+		case $(networksetup -getsearchdomains "$svc" 2>/dev/null) in *"aren't any"*|"") ;; *) run sudo networksetup -setsearchdomains "$svc" Empty; touched=1 ;; esac
+		for t in webproxy securewebproxy socksfirewallproxy; do
+			networksetup -get$t "$svc" 2>/dev/null | grep -q '^Enabled: Yes' && { run sudo networksetup -set${t}state "$svc" off; touched=1; }
 		done
-	done
+		networksetup -getautoproxyurl "$svc" 2>/dev/null | grep -q '^Enabled: Yes' && { run sudo networksetup -setautoproxystate "$svc" off; touched=1; }
+		networksetup -getproxyautodiscovery "$svc" 2>/dev/null | grep -q ': On' && { run sudo networksetup -setproxyautodiscovery "$svc" off; touched=1; }
+		[ "$touched" = 0 ] && n_clean=$((n_clean + 1))
+	done <<EOF
+$(networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | sed 's/^\*//')
+EOF
+	say "      ${D}$n_clean service(s) already at defaults, left alone${N}"
 	step "flush routes (drops tunnel split routes and stale host routes)"
-	sudo route -n flush >/dev/null
-	sudo route -n delete -inet6 -net ::/1 >/dev/null 2>&1
-	sudo route -n delete -inet6 -net 8000::/1 >/dev/null 2>&1
+	run sudo route -n flush
+	run sudo route -n delete -inet6 -net ::/1
+	run sudo route -n delete -inet6 -net 8000::/1
 	step "flush DNS cache"
-	sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
+	run sudo dscacheutil -flushcache
+	run sudo killall -HUP mDNSResponder
 	if [ -n "$WIFI_IF" ]; then
 		step "power-cycle Wi-Fi ($WIFI_IF) and renew DHCP"
-		networksetup -setairportpower "$WIFI_IF" off; sleep 3
-		networksetup -setairportpower "$WIFI_IF" on
-		for i in $(seq 1 20); do ifconfig "$WIFI_IF" | grep -q 'inet ' && break; sleep 1; done
-		sudo ipconfig set "$WIFI_IF" DHCP
+		run networksetup -setairportpower "$WIFI_IF" off
+		[ "$DRY" = 1 ] || sleep 3
+		run networksetup -setairportpower "$WIFI_IF" on
+		[ "$DRY" = 1 ] || for i in $(seq 1 20); do ifconfig "$WIFI_IF" | grep -q 'inet ' && break; sleep 1; done
+		run sudo ipconfig set "$WIFI_IF" DHCP
+	fi
+	if [ "$DRY" = 1 ]; then
+		say ""; say "  dry run: nothing changed. Then it would re-run 'netdiag -q'."
+		return 0
 	fi
 	for i in $(seq 1 15); do route -n get default >/dev/null 2>&1 && break; sleep 1; done
 	say ""; say "  done. Re-checking..."
@@ -493,7 +532,9 @@ nuke() {
 	say "aside and reboot (rebuilds all network settings from scratch)."
 }
 if [ "$NUKE" = 1 ]; then
-	if [ "$OS" != Darwin ]; then say "--nuke is macOS-only"; else
+	if [ "$OS" != Darwin ]; then say "--nuke is macOS-only"
+	elif [ "$DRY" = 1 ]; then nuke
+	else
 		printf '\n%sReset ALL network settings now?%s (VPNs off, DNS/proxies automatic, routes flushed, Wi-Fi cycled) [y/N] ' "$B" "$N" >&3
 		read -r ans </dev/tty
 		case $ans in [yY]*) nuke ;; *) say "skipped" ;; esac
