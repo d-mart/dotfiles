@@ -1,0 +1,503 @@
+#!/bin/bash
+# netdiag -- "Wi-Fi says connected, but nothing works."
+#
+# Walks the stack bottom-up and stops guessing: link -> IP/DHCP -> routes ->
+# gateway -> internet by raw IP -> DNS -> HTTP/captive portal, plus the things
+# on this laptop that are known to break it: VPN tunnels (Nebula via vpnctl,
+# WireGuard, Tailscale) holding the default route, DNS pinned to a resolver
+# that only exists at home (10.13.37.1), proxies, leftover reject routes.
+#
+#   netdiag          run every check, print a verdict, save a report
+#   netdiag --fix    same, then offer each fix it found (asks before each one)
+#   netdiag -q       verdict only (report file still has everything)
+#   netdiag --nuke   diagnose, then reset ALL networking state in one go: every
+#                    VPN off, DNS/proxies to automatic, route table flushed,
+#                    DNS cache flushed, Wi-Fi power-cycled, DHCP renewed; then
+#                    re-check. One confirmation, one sudo password.
+#
+# Report: ~/netdiag-YYYYmmdd-HHMMSS.log -- keep it, it is the evidence.
+# Everything has a timeout; the whole run takes ~30-60 s when offline.
+# Written for macOS /bin/bash 3.2; Linux gets the generic checks.
+
+FIX=0 QUIET=0 NUKE=0
+for a in "$@"; do
+	case $a in
+		--fix) FIX=1 ;;
+		--nuke) NUKE=1 ;;
+		-q|--quiet) QUIET=1 ;;
+		-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		*) echo "netdiag: unknown option $a" >&2; exit 2 ;;
+	esac
+done
+
+OS=$(uname -s)
+LOG="$HOME/netdiag-$(date +%Y%m%d-%H%M%S).log"
+VPNCTL=/usr/local/libexec/nebula-mesh/vpnctl
+
+if [ -t 1 ]; then
+	R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' D=$'\e[2m' N=$'\e[0m'
+else
+	R= G= Y= B= D= N=
+fi
+
+# Screen gets everything (or nothing with -q); the log always gets everything, uncolored.
+exec 3>&1
+exec > >(perl -pe 's/\e\[[0-9;]*m//g' > "$LOG") 2>&1
+say()  { printf '%s\n' "$*"; [ "$QUIET" = 1 ] || printf '%s\n' "$*" >&3; }
+hdr()  { say ""; say "${B}== $*${N}"; }
+ok()   { say "  ${G}ok${N}    $*"; }
+warn() { say "  ${Y}WARN${N}  $*"; }
+bad()  { say "  ${R}FAIL${N}  $*"; }
+info() { say "  ${D}..${N}    $*"; }
+raw()  { while IFS= read -r l; do say "        ${D}$l${N}"; done; }
+
+# Findings feed the verdict; fixes feed --fix. Parallel arrays (bash 3.2).
+FINDINGS=() FIX_DESC=() FIX_CMD=()
+finding() { FINDINGS+=("$*"); }
+add_fix() { FIX_DESC+=("$1"); FIX_CMD+=("$2"); }
+
+# Bounded execution without coreutils `timeout`.
+tmo() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV or exit 127' "$s" "$@"; }
+
+ping1() {   # ping1 HOST [boundif]
+	if [ "$OS" = Darwin ]; then
+		if [ -n "${2:-}" ]; then ping -c2 -t3 -q -b "$2" "$1" >/dev/null 2>&1
+		else ping -c2 -t3 -q "$1" >/dev/null 2>&1; fi
+	else
+		if [ -n "${2:-}" ]; then ping -c2 -W2 -q -I "$2" "$1" >/dev/null 2>&1
+		else ping -c2 -W2 -q "$1" >/dev/null 2>&1; fi
+	fi
+}
+tcp1() { if [ "$OS" = Darwin ]; then nc -z -G 3 -w 3 "$1" "$2" >/dev/null 2>&1; else tmo 4 nc -z -w 3 "$1" "$2" >/dev/null 2>&1; fi; }
+dig1() {    # dig1 NAME [@server] -> first A record, empty on failure
+	if command -v dig >/dev/null; then
+		tmo 5 dig +time=2 +tries=1 +short ${2:+"$2"} "$1" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1
+	else
+		tmo 5 getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1{print $1}'
+	fi
+}
+sys_resolve() { # through the OS resolver, the way apps do it
+	if [ "$OS" = Darwin ]; then
+		tmo 6 dscacheutil -q host -a name "$1" 2>/dev/null | awk '/^ip_address:/{print $2; exit}'
+	else
+		tmo 6 getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1{print $1}'
+	fi
+}
+is_private() { case $1 in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;; esac; return 1; }
+same_24() { [ "${1%.*}" = "${2%.*}" ]; }   # crude, but home/hotspot nets are /24-ish
+
+say "${B}netdiag${N} $(date '+%F %T')  host=$(hostname -s)  os=$OS $(sw_vers -productVersion 2>/dev/null)"
+say "${D}report: $LOG${N}"
+
+# ---------------------------------------------------------------- 1. link + IP
+hdr "1. Interfaces and addresses"
+PHYS_IF="" PHYS_IP="" WIFI_IF=""
+if [ "$OS" = Darwin ]; then
+	WIFI_IF=$(networksetup -listallhardwareports 2>/dev/null | awk '/Hardware Port: (Wi-Fi|AirPort)/{getline; print $2; exit}')
+	for ifc in $(ifconfig -l); do
+		case $ifc in lo0|gif*|stf*|anpi*|ap*|awdl*|llw*|bridge*|pktap*) continue ;; esac
+		ip4=$(ifconfig "$ifc" 2>/dev/null | awk '/inet /{print $2; exit}')
+		st=$(ifconfig "$ifc" 2>/dev/null | awk '/status:/{print $2; exit}')
+		[ -z "$ip4" ] && continue
+		case $ifc in
+			utun*) info "$ifc  $ip4  (tunnel)" ;;
+			*)
+				svc=$(networksetup -listallhardwareports 2>/dev/null | awk -v d="$ifc" '/Hardware Port:/{p=substr($0,16)} $0=="Device: " d {print p; exit}')
+				line="$ifc  $ip4  ${svc:+[$svc]} ${st:+status=$st}"
+				case $ip4 in
+					169.254.*) bad "$line  <- self-assigned: DHCP got no answer"; finding "dhcp" ;;
+					*) ok "$line"; [ -z "$PHYS_IF" ] && PHYS_IF=$ifc PHYS_IP=$ip4 ;;
+				esac ;;
+		esac
+	done
+	if [ -n "$WIFI_IF" ]; then
+		ssid=$(ipconfig getsummary "$WIFI_IF" 2>/dev/null | awk -F' : ' '/^ +SSID : /{print $2; exit}')
+		pw=$(networksetup -getairportpower "$WIFI_IF" 2>/dev/null | awk '{print $NF}')
+		info "Wi-Fi $WIFI_IF power=$pw ssid=${ssid:-?}"
+		if [ -n "$(ifconfig "$WIFI_IF" | awk '/inet /{print $2}')" ]; then
+			info "DHCP from network: router=$(ipconfig getoption "$WIFI_IF" router 2>/dev/null) dns=$(ipconfig getoption "$WIFI_IF" domain_name_server 2>/dev/null)"
+		fi
+	fi
+else
+	ip -4 -br addr 2>/dev/null | grep -v '^lo ' | raw
+	PHYS_IF=$(ip route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+	PHYS_IP=$(ip -4 -br addr show "$PHYS_IF" 2>/dev/null | awk '{sub(/\/.*/,"",$3); print $3}')
+fi
+if [ -z "$PHYS_IF" ]; then
+	bad "no physical interface has a usable IPv4 address"
+	finding "noaddr"
+	[ -n "$WIFI_IF" ] && add_fix "renew DHCP on $WIFI_IF" "sudo ipconfig set $WIFI_IF DHCP"
+fi
+
+# ---------------------------------------------------------------- 2. routes
+hdr "2. Routes"
+DEF_IF="" DEF_GW="" PHYS_GW=""
+if [ "$OS" = Darwin ]; then
+	DEF_GW=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}')
+	DEF_IF=$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
+	NET_IF=$(route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2; exit}')
+	[ -n "$PHYS_IF" ] && PHYS_GW=$(route -n get -ifscope "$PHYS_IF" default 2>/dev/null | awk '/gateway:/{print $2; exit}')
+	netstat -rn -f inet 2>/dev/null | awk 'NR>3 && ($1=="default" || $1=="0/1" || $1=="128.0/1" || $1 ~ /^0\.0\.0\.0/)' | raw
+	SPLIT=$(netstat -rn -f inet 2>/dev/null | awk '$1=="0/1" || $1=="128.0/1" {print $NF}' | sort -u | tr '\n' ' ')
+	V6REJ=$(netstat -rn -f inet6 2>/dev/null | awk '($1=="::/1" || $1=="8000::/1") && $3 ~ /R/' | wc -l | tr -d ' ')
+else
+	ip route show 2>/dev/null | raw
+	DEF_GW=$(ip route show default | awk '{print $3; exit}')
+	DEF_IF=$PHYS_IF
+	NET_IF=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+	PHYS_GW=$DEF_GW SPLIT="" V6REJ=0
+fi
+[ -z "$PHYS_GW" ] && PHYS_GW=$DEF_GW
+
+if [ -z "$DEF_GW$DEF_IF" ]; then
+	bad "no default route at all"; finding "noroute"
+else
+	ok "default route: via ${DEF_GW:-?} on ${DEF_IF:-?}"
+fi
+case $NET_IF in
+	utun*|tun*|wg*|nebula*|tailscale*)
+		warn "internet traffic (to 1.1.1.1) goes into tunnel ${B}$NET_IF${N}, not $PHYS_IF"
+		finding "tunnel_default" ;;
+	"") ;;
+	*) ok "internet traffic leaves via $NET_IF" ;;
+esac
+[ -n "$SPLIT" ] && warn "full-tunnel split routes (0/1 + 128/1) on: $SPLIT"
+if [ "${V6REJ:-0}" -gt 0 ]; then
+	warn "IPv6 ::/1 + 8000::/1 reject routes present (nebula full-tunnel leftovers if no tunnel is up)"
+	finding "v6reject"
+	add_fix "delete IPv6 reject routes ::/1 and 8000::/1" "sudo route -n delete -inet6 -net ::/1; sudo route -n delete -inet6 -net 8000::/1"
+fi
+
+# ---------------------------------------------------------------- 3. VPN / tunnels
+hdr "3. VPNs and tunnels"
+VPN_ACTIVE=""
+if [ -x "$VPNCTL" ]; then
+	m=$("$VPNCTL" status 2>/dev/null)
+	if [ "$m" = off ]; then ok "vpnctl: off"
+	else warn "vpnctl: ${B}$m${N} is ON"; VPN_ACTIVE="$VPN_ACTIVE vpnctl:$m"; fi
+fi
+nb=$(pgrep -fl 'nebula' 2>/dev/null | grep -v netdiag)
+[ -n "$nb" ] && { warn "nebula processes running:"; echo "$nb" | raw; }
+[ -d /var/run/nebula-mesh ] && info "/var/run/nebula-mesh exists (nebula-run full-tunnel state)"
+# nebula-run's full-tunnel DNS: temporary dynamic-store keys held by a scutil
+# session. They vanish when nebula-run dies; present without nebula = a bug.
+if [ "$OS" = Darwin ]; then
+	ndns=$(printf 'show State:/Network/Service/net.dmartinez.nebula/DNS\n' | scutil 2>/dev/null | awk '/[0-9]+ : [0-9.]+/{print $3}' | tr '\n' ' ')
+	if [ -n "$ndns" ]; then
+		if [ -n "$nb" ]; then info "nebula tunnel DNS override active: $ndns"
+		else bad "nebula tunnel DNS override ($ndns) present but nebula is not running"; finding "nebula_dns_stale"
+			add_fix "kill the scutil session holding nebula's DNS override" "sudo kill \$(cat /var/run/nebula-mesh/dns-holder.pid)"
+		fi
+	fi
+fi
+if [ -r /var/log/nebula.log ]; then
+	info "last nebula-run events:"
+	grep 'nebula-run' /var/log/nebula.log | tail -4 | raw
+	recent=$(tail -200 /var/log/nebula.log | grep -c 'DNS resolution failed\|Handshake timed out')
+	[ "$recent" -gt 20 ] && [ -n "$nb" ] && { bad "nebula cannot reach its lighthouse ($recent failures in the last 200 log lines)"; finding "nebula_dead"; }
+fi
+if [ "$OS" = Darwin ]; then
+	nc_up=$(scutil --nc list 2>/dev/null | grep -E '\((Connected|Connecting)\)' | grep -v 'io\.tailscale' | sed -E 's/.*"([^"]+)".*/\1/')
+	if [ -n "$nc_up" ]; then
+		while IFS= read -r t; do warn "VPN service connected/connecting: ${B}$t${N}"; VPN_ACTIVE="$VPN_ACTIVE nc:$t"; done <<<"$nc_up"
+	else
+		ok "no macOS VPN services (WireGuard app) connected"
+	fi
+	for u in $(ifconfig -l | tr ' ' '\n' | grep '^utun'); do
+		a=$(ifconfig "$u" | awk '/inet /{print $2; exit}')
+		[ -n "$a" ] && info "$u has IPv4 $a"
+	done
+	pxy=$(scutil --proxy 2>/dev/null | grep -E '(HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable) : 1')
+	if [ -n "$pxy" ]; then warn "system proxy enabled:"; scutil --proxy | raw; finding "proxy"; else ok "no system proxy"; fi
+	fx=$(systemextensionsctl list 2>/dev/null | grep 'activated enabled' | sed -E 's/.*\t([^\t]+)\t\[activated enabled\].*/\1/' | grep -viE 'wireguard|tailscale')
+	[ -n "$fx" ] && { info "other system/network extensions (content filters can block traffic):"; echo "$fx" | raw; }
+fi
+if command -v tailscale >/dev/null; then
+	ts=$(tmo 4 tailscale status 2>&1 | head -1)
+	case $ts in *stopped*|*"not running"*|*NeedsLogin*|"") ok "tailscale: ${ts:-not running}" ;;
+		*) en=$(tmo 4 tailscale debug prefs 2>/dev/null | awk -F'"' '/"ExitNodeID"/{print $4}')
+		   warn "tailscale running${en:+ with exit node $en}"; VPN_ACTIVE="$VPN_ACTIVE tailscale" ;;
+	esac
+fi
+for e in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy; do
+	eval v=\${$e:-}
+	[ -n "$v" ] && warn "shell env $e=$v"
+done
+if [ -n "$VPN_ACTIVE" ]; then
+	finding "vpn_on"
+	if [ -x "$VPNCTL" ]; then add_fix "turn every VPN off (vpnctl off)" "$VPNCTL off"; fi
+	[ -n "$nc_up" ] && while IFS= read -r t; do add_fix "stop VPN service \"$t\"" "scutil --nc stop \"$t\""; done <<<"$nc_up"
+	case $VPN_ACTIVE in *tailscale*) add_fix "tailscale down" "tailscale down" ;; esac
+fi
+
+# ---------------------------------------------------------------- 4. gateway
+hdr "4. Local gateway"
+GW_OK=0
+if [ -n "$PHYS_GW" ]; then
+	if ping1 "$PHYS_GW" "$PHYS_IF"; then ok "gateway $PHYS_GW answers ping"; GW_OK=1
+	else
+		mac=$( [ "$OS" = Darwin ] && arp -n "$PHYS_GW" 2>/dev/null | awk '{print $4}')
+		case $mac in ""|"(incomplete)") bad "gateway $PHYS_GW: no ping and no ARP entry (not on the LAN at all?)"; finding "gw_dead" ;;
+			*) warn "gateway $PHYS_GW drops ping but is on the LAN (ARP $mac) -- often normal"; GW_OK=1 ;;
+		esac
+	fi
+else
+	bad "no gateway to test"
+fi
+
+# ---------------------------------------------------------------- 5. internet by IP
+hdr "5. Internet by raw IP (no DNS involved)"
+IP_OK=0 PHYS_IP_OK=0
+for t in 1.1.1.1 8.8.8.8 9.9.9.9; do
+	if ping1 "$t"; then ok "ping $t (default route)"; IP_OK=1; else bad "ping $t (default route)"; fi
+done
+if tcp1 1.1.1.1 443; then ok "TCP 1.1.1.1:443"; IP_OK=1; else bad "TCP 1.1.1.1:443"; fi
+code=$(tmo 8 curl -s -o /dev/null -m 6 -w '%{http_code}' https://1.1.1.1/ 2>/dev/null)
+case $code in 2*|3*) ok "HTTPS https://1.1.1.1 -> $code"; IP_OK=1 ;; *) bad "HTTPS https://1.1.1.1 -> ${code:-no answer}" ;; esac
+# Same thing pinned to the physical interface, around any tunnel.
+if [ -n "$PHYS_IF" ] && [ "$NET_IF" != "$PHYS_IF" ]; then
+	if ping1 1.1.1.1 "$PHYS_IF" || ping1 8.8.8.8 "$PHYS_IF"; then
+		ok "ping bound to $PHYS_IF (bypassing the tunnel) works -> the network itself is fine"; PHYS_IP_OK=1
+	else
+		bad "ping bound to $PHYS_IF also fails -> the network itself has no internet"
+	fi
+else
+	PHYS_IP_OK=$IP_OK
+fi
+[ "$IP_OK" = 0 ] && finding "no_ip"
+
+# ---------------------------------------------------------------- 6. DNS
+hdr "6. DNS"
+if [ "$OS" = Darwin ]; then
+	SYS_NS=$(scutil --dns 2>/dev/null | awk '/^DNS configuration \(for scoped/{exit} /nameserver\[[0-9]+\]/{print $3}' | awk '!s[$0]++' | tr '\n' ' ')
+	info "resolvers in use: ${SYS_NS:-none}"
+	ls /etc/resolver 2>/dev/null | grep -q . && info "/etc/resolver overrides: $(ls /etc/resolver | tr '\n' ' ')"
+	while IFS= read -r svc; do
+		case $svc in "An asterisk"*|\**) continue ;; esac
+		d=$(networksetup -getdnsservers "$svc" 2>/dev/null)
+		case $d in *"aren't any"*|"") continue ;; esac
+		dl=$(echo "$d" | tr '\n' ' ')
+		stale=0
+		for s in $d; do is_private "$s" && ! same_24 "$s" "$PHYS_IP" && stale=1; done
+		if [ "$stale" = 1 ]; then
+			bad "\"$svc\" has DNS hard-set to ${B}$dl${N}-- private address, not on this network ($PHYS_IP)"
+			finding "dns_pinned"
+		else
+			warn "\"$svc\" has DNS hard-set to $dl (manual, overrides what the network offers)"
+			finding "dns_manual"
+		fi
+		add_fix "reset DNS on \"$svc\" to automatic (was: $dl)" "sudo networksetup -setdnsservers \"$svc\" Empty"
+	done < <(networksetup -listallnetworkservices 2>/dev/null)
+else
+	info "resolv.conf: $(grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
+	command -v resolvectl >/dev/null && resolvectl dns 2>/dev/null | raw
+	SYS_NS=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null)
+fi
+for ns in $SYS_NS; do
+	if [ -n "$(dig1 example.com "@$ns")" ]; then ok "resolver $ns answers"
+	else bad "resolver $ns does not answer"; finding "ns_dead"; fi
+done
+PUB_DNS_OK=0
+for ns in 1.1.1.1 8.8.8.8; do
+	if [ -n "$(dig1 example.com "@$ns")" ]; then ok "public resolver $ns answers (DNS over UDP/53 is not blocked)"; PUB_DNS_OK=1; break
+	else bad "public resolver $ns does not answer"; fi
+done
+SYS_DNS_OK=0
+for n in apple.com google.com; do
+	a=$(sys_resolve "$n")
+	if [ -n "$a" ]; then ok "system lookup $n -> $a"; SYS_DNS_OK=1; else bad "system lookup $n failed (this is what browsers use)"; fi
+done
+[ "$SYS_DNS_OK" = 0 ] && finding "dns_fail"
+[ "$OS" = Darwin ] && add_fix "flush the DNS cache" "sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder"
+
+# ---------------------------------------------------------------- 7. HTTP
+hdr "7. HTTP and captive portal"
+body=$(tmo 8 curl -s -m 6 http://captive.apple.com/hotspot-detect.html 2>/dev/null)
+case $body in
+	*Success*) ok "captive.apple.com -> Success (no captive portal)" ;;
+	"") bad "captive.apple.com: no response" ;;
+	*) warn "captive.apple.com returned something else -> ${B}captive portal${N} (log in through a browser)"; finding "captive"
+	   echo "$body" | head -5 | raw ;;
+esac
+code=$(tmo 8 curl -s -o /dev/null -m 6 -w '%{http_code}' https://www.google.com/generate_204 2>/dev/null)
+case $code in 204) ok "https://www.google.com/generate_204 -> 204" ;; *) bad "https://www.google.com/generate_204 -> ${code:-no answer}" ;; esac
+
+# ---------------------------------------------------------------- 8. path quality
+hdr "8. Path, MTU, IPv6, clock"
+# Where do packets die? -q1 -w1 keeps a dead path to ~10 s.
+if command -v traceroute >/dev/null; then
+	info "traceroute 1.1.1.1 (default route):"
+	tmo 20 traceroute -n -q1 -w1 -m 10 1.1.1.1 2>&1 | grep -v '^traceroute to' | raw
+	if [ "$OS" = Darwin ] && [ -n "$PHYS_IF" ] && [ "$NET_IF" != "$PHYS_IF" ]; then
+		info "traceroute 1.1.1.1 bound to $PHYS_IF (around the tunnel):"
+		tmo 20 traceroute -n -q1 -w1 -m 10 -i "$PHYS_IF" 1.1.1.1 2>&1 | grep -v '^traceroute to' | raw
+	fi
+fi
+# MTU black hole: small packets pass, full-size ones vanish. Symptom: things
+# "connect" but pages hang. Common on hotspots and through tunnels.
+if [ "$OS" = Darwin ] && [ "$IP_OK" = 1 ]; then
+	if ping -D -c1 -t2 -s 1472 1.1.1.1 >/dev/null 2>&1; then ok "1500-byte packets pass (MTU fine)"
+	else
+		fit=""
+		for s in 1432 1392 1352 1272 1172; do ping -D -c1 -t2 -s $s 1.1.1.1 >/dev/null 2>&1 && { fit=$((s + 28)); break; }; done
+		if [ -n "$fit" ]; then warn "full 1500-byte packets are dropped; largest that passed ~$fit bytes (path MTU < 1500)"; finding "mtu"
+			add_fix "lower $DEF_IF MTU to $fit (resets when the interface does)" "sudo ifconfig $DEF_IF mtu $fit"
+		else warn "large pings fail, small ones work -- MTU problem or ICMP filtering"; fi
+	fi
+fi
+# Broken IPv6: an address, but no working route. Apps try v6 first and stall.
+v6=$( [ -n "$PHYS_IF" ] && ifconfig "$PHYS_IF" 2>/dev/null | awk '/inet6 / && $2 !~ /^fe80/ {print $2; exit}')
+if [ -n "$v6" ]; then
+	if tmo 8 curl -6 -s -o /dev/null -m 6 https://www.google.com/generate_204; then ok "IPv6 works ($v6)"
+	else warn "IPv6 address $v6, but IPv6 traffic fails -- apps can stall before falling back"; finding "v6broken"
+		[ "$OS" = Darwin ] && [ -n "$WIFI_IF" ] && add_fix "turn IPv6 off on Wi-Fi (undo: networksetup -setv6automatic Wi-Fi)" "sudo networksetup -setv6off Wi-Fi"
+	fi
+else
+	info "no global IPv6 on ${PHYS_IF:-?} (normal for many networks)"
+fi
+# Clock: a wrong clock makes every TLS certificate "invalid".
+hd=$(tmo 8 curl -sI -m 6 http://captive.apple.com 2>/dev/null | awk -F': ' 'tolower($1)=="date"{print $2}' | tr -d '\r')
+if [ -n "$hd" ]; then
+	srv=$( [ "$OS" = Darwin ] && date -juf '%a, %d %b %Y %T GMT' "$hd" +%s 2>/dev/null || date -ud "$hd" +%s 2>/dev/null)
+	skew=$(( $(date -u +%s) - ${srv:-$(date -u +%s)} )); skew=${skew#-}
+	if [ "$skew" -gt 300 ]; then bad "clock is off by ${skew}s -- HTTPS will fail everywhere"; finding "clock"
+		add_fix "sync the clock" "sudo sntp -sS time.apple.com"
+	else ok "clock within ${skew}s of server time"; fi
+fi
+if [ "$OS" = Darwin ]; then
+	sig=$(tmo 15 system_profiler SPAirPortDataType 2>/dev/null | awk '/Current Network Information:/{f=1} f && /(PHY Mode|Channel|Signal \/ Noise|Transmit Rate):/{gsub(/^ +/,""); printf "%s; ", $0} /Other Local Wi-Fi Networks:/{exit}')
+	[ -n "$sig" ] && info "Wi-Fi link: $sig"
+fi
+
+# ---------------------------------------------------------------- verdict
+has() { local f; for f in "${FINDINGS[@]}"; do [ "$f" = "$1" ] && return 0; done; return 1; }
+QUIET=0   # the verdict always reaches the screen
+hdr "VERDICT"
+if has noaddr || has dhcp; then
+	bad "Not really connected: no usable IP address. Forget the network and rejoin, or renew DHCP (--fix)."
+elif has noroute; then
+	bad "No default route. Renew DHCP (--fix), or toggle Wi-Fi off and on."
+elif has tunnel_default && [ "$PHYS_IP_OK" = 1 ] && [ "$IP_OK" = 0 ]; then
+	bad "A VPN tunnel ($NET_IF) holds the default route and is dead. The network itself works. Turn VPNs off (--fix)."
+elif has gw_dead; then
+	bad "The gateway is unreachable. The network is broken or isolating clients. Try another network or the phone hotspot."
+elif [ "$IP_OK" = 0 ] && [ "$PHYS_IP_OK" = 0 ]; then
+	if has captive; then bad "Captive portal. Open http://captive.apple.com in a browser and sign in."
+	else bad "The LAN works, but this network has no internet upstream (or blocks you). Not a laptop problem."; fi
+elif [ "$SYS_DNS_OK" = 0 ]; then
+	if has dns_pinned; then
+		bad "DNS is the problem: DNS is hard-set to a resolver that does not exist on this network. Raw IP works, so apps look offline. Reset it to automatic (--fix)."
+	elif [ "$PUB_DNS_OK" = 1 ]; then
+		bad "DNS is the problem: the configured resolver is dead, but public DNS works. Reset DNS and flush the cache (--fix)."
+	else
+		bad "DNS is blocked entirely (even 1.1.1.1:53). Likely a captive portal or a strict network."
+	fi
+elif has clock; then
+	bad "The clock is wrong, so every HTTPS certificate fails. Sync it (--fix)."
+elif has captive; then
+	warn "Captive portal. Open http://captive.apple.com in a browser and sign in."
+elif has mtu; then
+	warn "Path MTU is below 1500. Small requests work, big ones hang. Lower the MTU (--fix)."
+elif has v6broken; then
+	warn "IPv6 is broken here. Apps may stall before falling back to IPv4. Turn IPv6 off (--fix)."
+elif has proxy; then
+	warn "A system proxy is configured. If apps fail, that is the likely culprit."
+else
+	ok "Connectivity looks fine from here (IP, DNS and HTTP all work). If one app still fails, it is app-specific."
+fi
+has dns_manual && ! has dns_pinned && warn "Note: DNS is manually set. That works here, but it can break on other networks."
+has vpn_on && ! has tunnel_default && info "A VPN is on, but it does not hold the default route."
+say ""
+say "${D}full report saved: $LOG${N}"
+
+# ---------------------------------------------------------------- --fix
+if [ "${#FIX_CMD[@]}" -gt 0 ]; then
+	if [ "$FIX" = 1 ]; then
+		say ""; say "${B}== Fixes${N} (each asks first; sudo may prompt)"
+		i=0
+		while [ $i -lt ${#FIX_CMD[@]} ]; do
+			printf '  %s\n    %s%s%s\n  run it? [y/N] ' "${FIX_DESC[$i]}" "$D" "${FIX_CMD[$i]}" "$N" >&3
+			read -r ans </dev/tty
+			echo "fix offered: ${FIX_DESC[$i]} -> ${ans:-n}"
+			case $ans in [yY]*) bash -c "${FIX_CMD[$i]}" </dev/tty >&3 2>&3 && echo "  done" >&3 ;; esac
+			i=$((i+1))
+		done
+		say ""; say "Re-run ${B}netdiag${N} to confirm."
+	else
+		say "${D}$((${#FIX_CMD[@]})) possible fix(es) found; run 'netdiag --fix' to apply them interactively, or 'netdiag --nuke' to reset everything.${N}"
+	fi
+fi
+
+# ---------------------------------------------------------------- appendix (report only)
+# Raw state for the post-mortem; never shown on screen.
+dump() { echo; echo "---- \$ $*"; tmo 20 "$@" 2>&1 | head -150; }
+echo; echo "================ APPENDIX: raw state ================"
+if [ "$OS" = Darwin ]; then
+	dump ifconfig
+	dump netstat -rn -f inet
+	dump netstat -rn -f inet6
+	dump scutil --nwi
+	dump scutil --dns
+	dump scutil --proxy
+	dump scutil --nc list
+	dump networksetup -listnetworkserviceorder
+	[ -n "$WIFI_IF" ] && dump ipconfig getsummary "$WIFI_IF"
+	[ -r /var/log/nebula.log ] && dump tail -60 /var/log/nebula.log
+	dump log show --last 10m --style compact --predicate 'process == "configd" OR process == "mDNSResponder" OR subsystem == "com.apple.wifi"'
+else
+	dump ip addr; dump ip route; dump ip -6 route; dump cat /etc/resolv.conf
+	command -v resolvectl >/dev/null && dump resolvectl status
+fi
+
+# ---------------------------------------------------------------- --nuke
+nuke() {
+	local svc t i
+	say ""; say "${B}== NUKE${N}"
+	sudo -v </dev/tty || { bad "need sudo"; return 1; }
+	step() { say "  ${B}>${N} $*"; }
+	step "all VPNs off"
+	[ -x "$VPNCTL" ] && "$VPNCTL" off
+	for i in mesh home vps; do sudo launchctl bootout "system/net.dmartinez.nebula-$i" 2>/dev/null; done
+	sudo pkill -x nebula 2>/dev/null
+	scutil --nc list 2>/dev/null | sed -nE 's/.*\((Connected|Connecting)\).*"([^"]+)".*/\2/p' | while IFS= read -r t; do scutil --nc stop "$t"; done
+	command -v tailscale >/dev/null && tmo 8 tailscale down 2>/dev/null
+	step "DNS, search domains and proxies -> automatic/off on every network service"
+	networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | sed 's/^\*//' | while IFS= read -r svc; do
+		sudo networksetup -setdnsservers "$svc" Empty
+		sudo networksetup -setsearchdomains "$svc" Empty
+		for t in setwebproxystate setsecurewebproxystate setsocksfirewallproxystate setautoproxystate setproxyautodiscovery; do
+			sudo networksetup -$t "$svc" off 2>/dev/null
+		done
+	done
+	step "flush routes (drops tunnel split routes and stale host routes)"
+	sudo route -n flush >/dev/null
+	sudo route -n delete -inet6 -net ::/1 >/dev/null 2>&1
+	sudo route -n delete -inet6 -net 8000::/1 >/dev/null 2>&1
+	step "flush DNS cache"
+	sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
+	if [ -n "$WIFI_IF" ]; then
+		step "power-cycle Wi-Fi ($WIFI_IF) and renew DHCP"
+		networksetup -setairportpower "$WIFI_IF" off; sleep 3
+		networksetup -setairportpower "$WIFI_IF" on
+		for i in $(seq 1 20); do ifconfig "$WIFI_IF" | grep -q 'inet ' && break; sleep 1; done
+		sudo ipconfig set "$WIFI_IF" DHCP
+	fi
+	for i in $(seq 1 15); do route -n get default >/dev/null 2>&1 && break; sleep 1; done
+	say ""; say "  done. Re-checking..."
+	exec >&3 2>&3; sleep 0.2
+	QUIET=1   # stdout is the screen now; say() would print twice
+	"$0" -q
+	say ""
+	say "Still broken? Last resorts (manual, not done here): forget the network and rejoin;"
+	say "reboot; or move /Library/Preferences/SystemConfiguration/{preferences,NetworkInterfaces}.plist"
+	say "aside and reboot (rebuilds all network settings from scratch)."
+}
+if [ "$NUKE" = 1 ]; then
+	if [ "$OS" != Darwin ]; then say "--nuke is macOS-only"; else
+		printf '\n%sReset ALL network settings now?%s (VPNs off, DNS/proxies automatic, routes flushed, Wi-Fi cycled) [y/N] ' "$B" "$N" >&3
+		read -r ans </dev/tty
+		case $ans in [yY]*) nuke ;; *) say "skipped" ;; esac
+	fi
+fi
+exec >&3 2>&3
+sleep 0.2   # let the log writer drain
