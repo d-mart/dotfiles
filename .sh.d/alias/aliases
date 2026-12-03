@@ -57,7 +57,7 @@ alias x5='openssl x509 -noout -text -in'  # x5 foo.crt -> view certificate
 
 # date / time formats
 alias today="date +%Y-%m-%d"
-alias time="date +%H-%M-%S"
+alias clock="date +%H-%M-%S"
 alias timestamp="date +%Y%m%d-%H%M%S"
 
 # 600-editor-setup.sh resolves these to a real path before this file loads;
