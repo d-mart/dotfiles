@@ -310,7 +310,8 @@ for n in apple.com google.com; do
 	if [ -n "$a" ]; then ok "system lookup $n -> $a"; SYS_DNS_OK=1; else bad "system lookup $n failed (this is what browsers use)"; fi
 done
 [ "$SYS_DNS_OK" = 0 ] && finding "dns_fail"
-[ "$OS" = Darwin ] && add_fix "flush the DNS cache" "sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder"
+# Only when lookups fail: otherwise it is noise in --fix.
+[ "$OS" = Darwin ] && [ "$SYS_DNS_OK" = 0 ] && add_fix "flush the DNS cache" "sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder"
 
 # ---------------------------------------------------------------- 7. HTTP
 hdr "7. HTTP and captive portal"
